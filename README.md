@@ -2,7 +2,9 @@
 
 Serve **Qwen3.8-27B** to several clients at once on a 128 GB Mac — the Metal
 answer to [MiaAI-Lab/Qwen3.8-27B-SGLang-DGX-Spark](https://github.com/MiaAI-Lab/Qwen3.8-27B-SGLang-DGX-Spark),
-which reaches ~10 concurrent on an NVIDIA DGX Spark with **SGLang**.
+which reaches ~10 concurrent on an NVIDIA DGX Spark with **SGLang**. On an
+M-series Mac with 128 GB, all three engines tested here served **16/16
+concurrent requests** with zero errors.
 
 **Why not just port that repo?** Its *speed* comes from CUDA-only tricks —
 NVFP4 W4A4 on Blackwell tensor cores, FP8 KV cache, `flashinfer`, mamba radix
@@ -16,30 +18,40 @@ CUDA features.) So the durable idea to port is not the engine, it's the policy:
 > budget — and FIFO-queue the rest, so N clients all succeed instead of
 > thrashing the machine.
 
-This repo ships that as **Track A** (oMLX + a gateway, stable today) and
-tracks the faithful engine port as **Track B** (SGLang-native-MLX,
-experimental).
+This repo ships that as **Track A** (oMLX + a gateway), ports the engine
+itself as **Track B** (SGLang's native MLX backend with five small patches for
+Qwen3.8), and compares both with **Track C** (Ollama with the GGUF build).
 
-## What your Mac can actually do
+## Results
 
-oMLX (the MLX server) already does continuous batching. Measured on an
-M-series, dense 27B, 8-bit, **distinct** prompts (~3k in / 256 out), quiet GPU:
+Clean benchmark (2026-08-16), `mlx-community/Qwen3.8-27B-8bit` on an M-series
+Mac with 128 GB, N simultaneous requests with distinct ~1,500-token prompts,
+one model server alone on the GPU. Aggregate output tok/s:
 
-| Concurrent in-model | Wall | Aggregate output | Per-request |
+| N concurrent | oMLX | SGLang-MLX (patched) | Ollama (GGUF Q8_0) |
 |---:|---:|---:|---:|
-| 1 | 49 s | 5.3 tok/s | 5.3 |
-| 2 | 65 s | 7.9 tok/s | 3.9 |
-| **4** | **97 s** | **10.6 tok/s** | 2.6 |
-| 6 | 203 s | 7.6 tok/s ⚠️ | 1.3 |
+| 1 | **12.0** | 10.3 | 6.8 |
+| 4 | **20.0** | 19.8 | 14.3 |
+| 16 (64 out) | 19.8 | **21.0** | 13.6 |
+| 16 (256 out, decode-heavy) | 35.7 | **47.4** | 16.8 |
 
-Decode is **memory-bandwidth-bound**, so past ~4 you gain nothing and then
-*lose*: at N=6 oMLX slams into its memory ceiling (104/107 GB) and the
-memory-pressure enforcer + paged-SSD-cache snapshotting thrash. **~4 in-model
-is the real ceiling on this class of Mac** — not a config bug, physics.
+- **16/16 concurrent requests succeeded with zero errors** on all three servers.
+- Decode-heavy at N=16, patched SGLang-MLX reaches **~47 tok/s** aggregate,
+  about 33% more than oMLX, with lower p50 latency (86 s vs 114 s).
+- oMLX has the best single-request latency, so it stays the better choice for
+  one interactive user.
+- Prefill-dominated runs plateau around 20 tok/s from N=4: prefill serializes
+  on the GPU, so extra concurrency mostly queues.
 
-The win this repo delivers: **admit 4 to the model, queue the rest**, so
-5–6 (or more) *clients* all get served with a short wait and zero errors —
-which is what "supports concurrency" means in practice.
+Full table, method and findings: [BENCHMARKS.md](BENCHMARKS.md). Raw output:
+[`bench-results/`](bench-results/).
+
+**Run one model server at a time.** An earlier run with a second 30 GB server
+resident on the GPU appeared to collapse at N=6 (7.6 tok/s) and ended in a
+Metal out-of-memory error. That was contention, not a hardware ceiling; the
+solo runs above show no collapse at N=16. The gateway's default `ADMIT=4` is a
+conservative setting from that earlier run; raise it if your workload is
+decode-heavy and memory allows.
 
 ## Pieces
 
@@ -48,7 +60,9 @@ which is what "supports concurrency" means in practice.
 | `gateway.py` | OpenAI + Anthropic-compatible reverse proxy. FIFO admission gate (`ADMIT`, default 4) in front of oMLX; queues overflow, streams SSE/JSON through, `/health` + `/metrics`. **Stdlib only, no pip installs.** |
 | `serve-omlx-tuned.sh` | Launch oMLX tuned for concurrency: `--memory-guard aggressive`, `--max-concurrent-requests`, `--no-cache` (best for distinct prompts), sane keepalive. |
 | `stack.sh` | Start tuned oMLX + gateway together; clients point at `:8080`. |
-| `bench_concurrency.py` | Reproduce the table above at any N, direct or via the gateway. |
+| `bench_concurrency.py` | Reproduce the benchmarks at any N, direct or via the gateway. |
+| `build-sglang-metal.sh`, `sglang-metal/` | Track B: build SGLang with the MLX backend, apply the Qwen3.8 patches, serve on `:30000`. |
+| `ollama/serve-ollama-concurrent.sh` | Track C: private Ollama instance on `:11500` with `OLLAMA_NUM_PARALLEL` slots. |
 
 ## Quick start
 
@@ -71,6 +85,7 @@ Watch it work:
 curl -s http://127.0.0.1:8080/metrics | python3 -m json.tool
 # {"admit_limit":4,"running":4,"waiting":2,"admitted":31,"completed":29,...}
 
+# args: model, N concurrent, prompt tokens, output tokens, base URL
 python3 bench_concurrency.py mlx-community--Qwen3.8-27B-8bit 6 3000 256 http://127.0.0.1:8080
 ```
 
@@ -99,44 +114,53 @@ and your prompts are short; drop to 3 for very long contexts.
 | MTP EAGLE speculative decode | (not available in MLX) |
 | chunked prefill 8192 | oMLX continuous batching (built-in) |
 
-Same shape, honest about what the hardware allows.
+Same shape, limited to what the hardware allows.
 
-## Track B: SGLang-native-MLX (experimental, faithful port)
+## Track B: SGLang-native-MLX (patched)
 
-As of 2026 SGLang has an official (build-from-source) Apple-Silicon path under
-its "Apple Device Support 2026 Q2" roadmap, using a **native MLX backend**
-(`SGLANG_USE_MLX=1`, ~5× the `torch.mps` fallback). This is the closest thing
-to running the DGX-Spark repo's actual engine on a Mac — you get SGLang's
-scheduler (radix cache, chunked prefill, continuous batching) instead of a
-front-door gate. See `sglang-metal/` for the build + launch scripts and a
-head-to-head benchmark against Track A.
+SGLang has an official, build-from-source Apple Silicon path using a native
+MLX backend (`SGLANG_USE_MLX=1`). This runs SGLang's own scheduler (radix
+cache, chunked prefill, continuous batching) on the Mac instead of a
+front-door gate. It shares the MLX runtime with oMLX, so it is bounded by the
+same memory bandwidth; the gain comes from better batch packing under
+decode-heavy load.
 
-Reality check: it runs on the same MLX runtime as oMLX, so peak throughput is
-bounded by the same memory bandwidth. The bet was that SGLang's scheduler packs
-concurrent batches better at the edge.
+Getting Qwen3.8-27B to serve took one config override and small source patches
+(details in [sglang-metal/PATCH-NOTES.md](sglang-metal/PATCH-NOTES.md)):
 
-**Result (tested Aug 2026): SGLang-MLX builds and launches on this Mac, but
-does _not_ yet serve Qwen3.8-27B.** Two model-specific walls, both real:
-
-1. **Hybrid-GDN.** Qwen3.8 uses gated-delta-net (linear-attention) layers. The
-   default mamba `extra_buffer` cache path asserts CUDA/XPU only. Worked around
-   with `--mamba-radix-cache-strategy no_buffer --disable-overlap-schedule
-   --page-size 1` — got past it.
+1. **Hybrid gated-delta-net layers.** The default mamba `extra_buffer` cache is
+   CUDA/XPU only; worked around with `--mamba-radix-cache-strategy no_buffer
+   --disable-overlap-schedule --page-size 1`.
 2. **VLM checkpoint.** The `mlx-community/Qwen3.8-27B-*` builds are vision
-   models (`Qwen3_5ForConditionalGeneration`). SGLang-MLX auto-enables
-   multimodal for that arch, can't register the MLX image processor, and gives
-   no CLI flag to force text-only → `Unrecognized image processor`.
+   models; `--json-model-override-args '{"language_model_only": true}'` runs
+   them text-only without a source change.
+3. **MLX backend bugs.** Patches for a mamba stats crash, a missing parent
+   init, a CPU/MPS device mismatch at batch size 2 and above, and mamba
+   allocator calls on prefix-cache hits under concurrency. All are in
+   `sglang-metal/patches/sglang-mlx-qwen38.patch`.
 
-So the head-to-head never got to run for *this* model. The build recipe and
-launch script (`build-sglang-metal.sh`, `sglang-metal/`) are kept — they work
-today for pure-text MLX models and will fit Qwen3.8 once SGLang's MLX VLM/GDN
-support lands. **For Qwen3.8-27B concurrency right now, Track A is the answer.**
+```bash
+./build-sglang-metal.sh                                  # clone, build, apply patches
+MAX_CONC=16 PORT=30000 ./sglang-metal/serve-sglang-metal.sh
+```
+
+## Track C: Ollama (GGUF)
+
+`ollama/serve-ollama-concurrent.sh` starts a private Ollama instance on
+`:11500` (leaving a system Ollama on `:11434` alone) with
+`OLLAMA_NUM_PARALLEL` slots (`PARALLEL`, default 8) and the local model
+`qwen3.8:atomic-q8` (`AtomicChat/Qwen3.8-27B-GGUF:Q8_0`). It is the easiest to
+set up and was fully stable, but slower than the MLX engines (see Results).
 
 ## Notes
 
-- GGUF (`AtomicChat/Qwen3.8-27B-GGUF`, etc.) runs under **Ollama**, not oMLX.
-  You can front an Ollama server with this same gateway (`UPSTREAM=http://127.0.0.1:11434`),
+- GGUF builds run under **Ollama** (Track C), not oMLX. You can front an Ollama server with this same gateway (`UPSTREAM=http://127.0.0.1:11434`),
   but Ollama's own parallelism (`OLLAMA_NUM_PARALLEL`) already queues — the
   gateway then mainly adds unified metrics and a hard FIFO cap.
-- Never run an Ollama model **and** oMLX at the same time — two model runtimes
-  fighting over the GPU cut prefill ~15× (measured).
+- Never run two model servers at the same time; runtimes fighting over the
+  GPU cut prefill ~15× (measured) and can end in a Metal out-of-memory error.
+- The Track B scripts assume the repo is checked out at
+  `~/Projects/qwen3.8concurent` (the patch path is hard-coded; the SGLang
+  source dir can be changed with `BUILD_DIR` / `SGLANG_SRC`).
+- Benchmark data and run guides are also published as a Hugging Face dataset:
+  [bluehawana/qwen3.8-27b-apple-silicon-concurrency](https://huggingface.co/datasets/bluehawana/qwen3.8-27b-apple-silicon-concurrency).
